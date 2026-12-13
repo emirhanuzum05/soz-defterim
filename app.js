@@ -1,31 +1,38 @@
 /* =========================================================
-   SÖZ DEFTERİM - PART 4: AI ONARIM, DÜZENLEME VE ESNEK ARAMA
+   SÖZ DEFTERİM - V2: SIRALI GEZİNTİ, AKILLI AYRIŞTIRMA & KART STÜDYOSU
    ========================================================= */
 
 const STORAGE_KEY = "soz_defterim_quotes_v1";
 const THEME_KEY = "soz_defterim_theme_v1";
+const FONT_SIZE_KEY = "soz_defterim_font_scale_v1";
 const API_KEY_STORAGE = "soz_defterim_gemini_key_v1";
 const AI_MODEL_STORAGE = "soz_defterim_gemini_model_v1";
 const DEFAULT_AI_MODEL = "gemini-2.5-flash";
 
-// Türkçe kısaltmalar (cümle sonu sanılıp bölünmemesi için)
+const FONT_LEVELS = [
+  { label: "Küçük", size: "1.05rem" },
+  { label: "Normal", size: "1.22rem" },
+  { label: "Büyük", size: "1.38rem" },
+  { label: "Çok Büyük", size: "1.56rem" },
+];
+
 const TR_ABBR_REGEX =
   /(^|[\s(])(vb|vs|dr|prof|doç|bkz|örn|yy|hz|av|müh|st|cad|sok|mah|no)\./gi;
 
-// Uygulama Durumu (State)
 const state = {
   quotes: [],
   activePool: "all",
   searchQuery: "",
   currentQuoteId: null,
   decks: {},
-  history: [],
-  historyIndex: -1,
+  fontIndex: 1,
 };
 
-// HTML Elemanları
 const el = {
+  updateBanner: document.getElementById("update-banner"),
+  reloadAppBtn: document.getElementById("reload-app-btn"),
   totalCount: document.getElementById("total-count"),
+  dailyQuoteBtn: document.getElementById("daily-quote-btn"),
   searchToggleBtn: document.getElementById("search-toggle-btn"),
   searchBar: document.getElementById("search-bar"),
   searchInput: document.getElementById("search-input"),
@@ -40,8 +47,11 @@ const el = {
   editBtn: document.getElementById("edit-btn"),
   deleteBtn: document.getElementById("delete-btn"),
   quoteText: document.getElementById("quote-text"),
+  quoteAuthor: document.getElementById("quote-author"),
+  quoteTags: document.getElementById("quote-tags"),
   favBtn: document.getElementById("fav-btn"),
   copyBtn: document.getElementById("copy-btn"),
+  shareImgBtn: document.getElementById("share-img-btn"),
   aiFixBtn: document.getElementById("ai-fix-btn"),
   prevBtn: document.getElementById("prev-btn"),
   randomBtn: document.getElementById("random-btn"),
@@ -51,21 +61,27 @@ const el = {
   importModal: document.getElementById("import-modal"),
   closeImportBtn: document.getElementById("close-import-btn"),
   txtFileInput: document.getElementById("txt-file-input"),
+  splitModeSelect: document.getElementById("split-mode-select"),
   bulkInput: document.getElementById("bulk-input"),
   autoCleanCheck: document.getElementById("auto-clean-check"),
   exportTxtBtn: document.getElementById("export-txt-btn"),
+  exportJsonBtn: document.getElementById("export-json-btn"),
   saveNotesBtn: document.getElementById("save-notes-btn"),
 
   // Edit Modal
   editModal: document.getElementById("edit-modal"),
   closeEditBtn: document.getElementById("close-edit-btn"),
   editQuoteInput: document.getElementById("edit-quote-input"),
+  editAuthorInput: document.getElementById("edit-author-input"),
   cancelEditBtn: document.getElementById("cancel-edit-btn"),
   saveEditBtn: document.getElementById("save-edit-btn"),
 
   // Settings Modal
   settingsModal: document.getElementById("settings-modal"),
   closeSettingsBtn: document.getElementById("close-settings-btn"),
+  fontDecBtn: document.getElementById("font-dec-btn"),
+  fontIncBtn: document.getElementById("font-inc-btn"),
+  fontSizeLabel: document.getElementById("font-size-label"),
   apiKeyInput: document.getElementById("api-key-input"),
   aiModelInput: document.getElementById("ai-model-input"),
   clearApiKeyBtn: document.getElementById("clear-api-key-btn"),
@@ -74,15 +90,11 @@ const el = {
 };
 
 /* =========================================================
-   1. METİN TEMİZLEME, ESNEK ARAMA VE CÜMLE SAYMA MOTORU
+   1. METİN TEMİZLEME, YAZAR/ETİKET AYRIŞTIRMA VE ARAMA MOTORU
    ========================================================= */
 
-/**
- * Türkçe karakter esnek arama normalleştirici:
- * "Işık ve Sabır" -> "isik ve sabir"
- */
 function normalizeForSearch(str) {
-  return str
+  return (str || "")
     .replace(/İ/g, "i")
     .replace(/I/g, "i")
     .toLowerCase()
@@ -95,6 +107,12 @@ function normalizeForSearch(str) {
     .replace(/â/g, "a")
     .replace(/î/g, "i")
     .replace(/û/g, "u");
+}
+
+function normalizeDuplicateKey(str) {
+  return normalizeForSearch(str)
+    .replace(/[.!?…"”',;:()\-—–\s]+/g, " ")
+    .trim();
 }
 
 function cleanTurkishText(rawText) {
@@ -133,6 +151,26 @@ function cleanTurkishText(rawText) {
   return text.trim();
 }
 
+function extractMetadata(rawLine) {
+  let working = rawLine.trim();
+  const tags = [];
+
+  working = working.replace(/(?:^|\s)#([a-zA-Z0-9ÇĞİÖŞÜçğıöşü_]+)/g, (_, tag) => {
+    const cleanTag = `#${tag.toLocaleLowerCase("tr-TR")}`;
+    if (!tags.includes(cleanTag)) tags.push(cleanTag);
+    return "";
+  }).trim();
+
+  let author = "";
+  const authorMatch = working.match(/\s+(?:—|–|-)\s+([A-ZÇĞİÖŞÜ][^.!?\n]{1,45})$/);
+  if (authorMatch && working.indexOf(authorMatch[0]) > 10) {
+    author = authorMatch[1].trim();
+    working = working.slice(0, working.indexOf(authorMatch[0])).trim();
+  }
+
+  return { text: working, author, tags };
+}
+
 function countSentences(text) {
   const masked = text
     .replace(TR_ABBR_REGEX, "$1$2")
@@ -162,37 +200,80 @@ function getPoolLabel(pool) {
   return labels[pool] || "Söz";
 }
 
-function parseBulkNotes(rawInput, shouldClean) {
-  const lines = rawInput.split(/\r?\n+/);
-  const existingNormalized = new Set(
-    state.quotes.map((q) => q.text.toLocaleLowerCase("tr-TR"))
+function splitInputByMode(rawInput, mode) {
+  if (mode === "paragraph") {
+    return rawInput
+      .split(/\r?\n\s*\r?\n+/)
+      .map((block) => block.replace(/\s*\r?\n\s*/g, " ").trim())
+      .filter(Boolean);
+  }
+
+  if (mode === "sentence") {
+    const savedAbbrs = [];
+    let masked = rawInput.replace(TR_ABBR_REGEX, (match) => {
+      const token = `__ABBR_${savedAbbrs.length}__`;
+      savedAbbrs.push(match);
+      return token;
+    });
+    masked = masked.replace(/\.{3}/g, "__ELLIPSIS__");
+
+    const rawSentences = masked
+      .split(/(?<=[.!?])\s+|\r?\n+/)
+      .map((s) => {
+        let restored = s.replace(/__ELLIPSIS__/g, "...");
+        savedAbbrs.forEach((abbr, i) => {
+          restored = restored.replace(`__ABBR_${i}__`, abbr);
+        });
+        return restored.trim();
+      })
+      .filter(Boolean);
+
+    return rawSentences;
+  }
+
+  // Varsayılan: Satır satır
+  return rawInput
+    .split(/\r?\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function parseBulkNotes(rawInput, shouldClean, splitMode) {
+  const chunks = splitInputByMode(rawInput, splitMode);
+  const existingKeys = new Set(
+    state.quotes.map((q) => normalizeDuplicateKey(q.text))
   );
 
   const added = [];
   let skippedDuplicates = 0;
 
-  for (const rawLine of lines) {
-    let line = rawLine.trim();
+  for (const rawChunk of chunks) {
+    let line = rawChunk.trim();
     if (!line || line.length < 4) continue;
     if (/^[-_=*~.]+$/.test(line)) continue;
     if (/^(sayfa\s*)?\d+$/i.test(line)) continue;
 
-    line = shouldClean
-      ? cleanTurkishText(line)
-      : line.replace(/^(\s*[-*•–—]+|\s*\d+[.)])\s+/, "").trim();
+    const meta = extractMetadata(line);
+    let finalText = shouldClean
+      ? cleanTurkishText(meta.text)
+      : meta.text.replace(/^(\s*[-*•–—]+|\s*\d+[.)])\s+/, "").trim();
 
-    const normalized = line.toLocaleLowerCase("tr-TR");
-    if (existingNormalized.has(normalized)) {
+    if (!finalText || finalText.length < 3) continue;
+
+    const dupKey = normalizeDuplicateKey(finalText);
+    if (existingKeys.has(dupKey)) {
       skippedDuplicates++;
       continue;
     }
 
-    existingNormalized.add(normalized);
-    const sentences = countSentences(line);
+    existingKeys.add(dupKey);
+    const sentences = countSentences(finalText);
 
     added.push({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      text: line,
+      text: finalText,
+      author: meta.author,
+      tags: meta.tags,
       sentences,
       pool: detectPool(sentences),
       favorite: false,
@@ -232,9 +313,7 @@ async function repairWithGeminiAI(originalText) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.2,
-      },
+      generationConfig: { temperature: 0.2 },
     }),
   });
 
@@ -247,11 +326,8 @@ async function repairWithGeminiAI(originalText) {
   const data = await response.json();
   let fixed = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
 
-  if (!fixed) {
-    throw new Error("Yapay zeka boş yanıt döndürdü");
-  }
+  if (!fixed) throw new Error("Yapay zeka boş yanıt döndürdü");
 
-  // Orijinal metinde tırnak yoksa modelin eklediği dış tırnakları temizle
   if (!/^["“]/.test(originalText.trim())) {
     fixed = fixed.replace(/^["“]|["”]$/g, "").trim();
   }
@@ -260,7 +336,7 @@ async function repairWithGeminiAI(originalText) {
 }
 
 /* =========================================================
-   3. TEKRARSIZ RASTGELE KART DESTESİ VE FİLTRELEME
+   3. FİLTRELEME, SIRALI GEZİNTİ VE TEKRARSIZ RASTGELE DESTE
    ========================================================= */
 
 function getFilteredQuotes() {
@@ -275,7 +351,13 @@ function getFilteredQuotes() {
     if (!matchesPool) return false;
     if (!q) return true;
 
-    return normalizeForSearch(item.text).includes(q);
+    const haystack = [
+      item.text,
+      item.author || "",
+      ...(item.tags || []),
+    ].join(" ");
+
+    return normalizeForSearch(haystack).includes(q);
   });
 }
 
@@ -314,7 +396,7 @@ function drawNextRandomQuote() {
 }
 
 /* =========================================================
-   4. EKRANA ÇİZİM VE GEZİNTİ
+   4. EKRANA ÇİZİM VE GEZİNTİ (OKLAR SIRALI, BUTON RASTGELE)
    ========================================================= */
 
 function updateTotalCount() {
@@ -332,8 +414,10 @@ function renderCard(quote, animate = true) {
       el.quoteIndex.textContent = "0 / 0";
       el.quoteText.textContent =
         state.quotes.length === 0
-          ? 'Henüz not eklenmedi. Sağ üstteki "+ Ekle" butonundan Samsung Notes metnini yapıştırarak başlayabilirsin.'
+          ? 'Henüz not eklenmedi. Sağ üstteki "+ Ekle" butonundan notlarını yapıştırarak başlayabilirsin.'
           : "Bu havuzda veya aramada eşleşen söz bulunamadı.";
+      el.quoteAuthor.classList.add("hidden");
+      el.quoteTags.classList.add("hidden");
       el.favBtn.classList.remove("favorited");
       el.favBtn.textContent = "☆ Favori";
       el.editBtn.classList.add("hidden");
@@ -349,6 +433,22 @@ function renderCard(quote, animate = true) {
     el.quoteText.textContent = quote.text;
     el.editBtn.classList.remove("hidden");
     el.deleteBtn.classList.remove("hidden");
+
+    if (quote.author) {
+      el.quoteAuthor.textContent = `— ${quote.author}`;
+      el.quoteAuthor.classList.remove("hidden");
+    } else {
+      el.quoteAuthor.classList.add("hidden");
+    }
+
+    if (Array.isArray(quote.tags) && quote.tags.length > 0) {
+      el.quoteTags.innerHTML = quote.tags
+        .map((t) => `<span class="tag-chip">${t}</span>`)
+        .join("");
+      el.quoteTags.classList.remove("hidden");
+    } else {
+      el.quoteTags.classList.add("hidden");
+    }
 
     if (quote.favorite) {
       el.favBtn.classList.add("favorited");
@@ -368,56 +468,187 @@ function renderCard(quote, animate = true) {
   setTimeout(() => {
     applyContent();
     el.quoteCard.classList.remove("is-switching");
-  }, 130);
+  }, 120);
 }
 
+// Sadece Rastgele Butonu ve Space Tuşu için
 function showRandomQuote(animate = true) {
   const nextQuote = drawNextRandomQuote();
   if (!nextQuote) {
     renderCard(null, animate);
     return;
   }
-
-  if (state.historyIndex < state.history.length - 1) {
-    state.history = state.history.slice(0, state.historyIndex + 1);
-  }
-
-  state.history.push(nextQuote.id);
-  state.historyIndex = state.history.length - 1;
   renderCard(nextQuote, animate);
 }
 
+// Sol Ok (←) ve Sağa Kaydırma: Tamamen Sıralı Önceki Kart (50 -> 49)
 function showPrevQuote() {
-  if (state.historyIndex <= 0) {
-    showToast("Daha önceki söz yok");
+  const filtered = getFilteredQuotes();
+  if (filtered.length === 0) {
+    renderCard(null, true);
     return;
   }
 
-  state.historyIndex--;
-  const prevId = state.history[state.historyIndex];
-  const found = state.quotes.find((q) => q.id === prevId);
-  if (found) {
-    renderCard(found, true);
-  } else {
-    showPrevQuote();
+  const currentIndex = filtered.findIndex((q) => q.id === state.currentQuoteId);
+  if (currentIndex === -1) {
+    renderCard(filtered[0], true);
+    return;
   }
+
+  const prevIndex = (currentIndex - 1 + filtered.length) % filtered.length;
+  if (currentIndex === 0 && filtered.length > 1) {
+    showToast(`Baştan sona geçildi (${filtered.length}. söz)`);
+  }
+  renderCard(filtered[prevIndex], true);
 }
 
+// Sağ Ok (→) ve Sola Kaydırma: Tamamen Sıralı Sonraki Kart (50 -> 51)
 function showNextQuote() {
-  if (state.historyIndex < state.history.length - 1) {
-    state.historyIndex++;
-    const nextId = state.history[state.historyIndex];
-    const found = state.quotes.find((q) => q.id === nextId);
-    if (found) {
-      renderCard(found, true);
-      return;
-    }
+  const filtered = getFilteredQuotes();
+  if (filtered.length === 0) {
+    renderCard(null, true);
+    return;
   }
-  showRandomQuote(true);
+
+  const currentIndex = filtered.findIndex((q) => q.id === state.currentQuoteId);
+  if (currentIndex === -1) {
+    renderCard(filtered[0], true);
+    return;
+  }
+
+  const nextIndex = (currentIndex + 1) % filtered.length;
+  if (nextIndex === 0 && filtered.length > 1) {
+    showToast("Liste tamamlandı, 1. söze dönüldü");
+  }
+  renderCard(filtered[nextIndex], true);
+}
+
+// Günün Sözü (Tarihe göre sabit günlük seçim)
+function showDailyQuote() {
+  if (state.quotes.length === 0) {
+    showToast("Önce deftere söz eklemelisin");
+    return;
+  }
+
+  // Tüm havuzuna geç ki günün sözü kesin görünsün
+  state.activePool = "all";
+  state.searchQuery = "";
+  el.searchInput.value = "";
+  el.searchBar.classList.add("hidden");
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.pool === "all");
+  });
+
+  const today = new Date().toISOString().slice(0, 10);
+  let hash = 0;
+  for (let i = 0; i < today.length; i++) {
+    hash = (hash * 31 + today.charCodeAt(i)) >>> 0;
+  }
+  const index = hash % state.quotes.length;
+  renderCard(state.quotes[index], true);
+  showToast(`☀️ Günün Sözü (${index + 1}. kart)`);
 }
 
 /* =========================================================
-   5. KAYIT, YEDEKLEME, TEMA VE BİLDİRİMLER
+   5. GÖRSEL KART STÜDYOSU (OFFLINE CANVAS PNG OLUŞTURUCU)
+   ========================================================= */
+
+async function shareOrDownloadQuoteCard() {
+  const current = state.quotes.find((q) => q.id === state.currentQuoteId);
+  if (!current) return;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 1080;
+  canvas.height = 1080;
+  const ctx = canvas.getContext("2d");
+
+  // Arka plan gradyanı
+  const grad = ctx.createLinearGradient(0, 0, 1080, 1080);
+  grad.addColorStop(0, "#0b1120");
+  grad.addColorStop(0.5, "#0f172a");
+  grad.addColorStop(1, "#1e293b");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 1080, 1080);
+
+  // Dekoratif dış çerçeve
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.35)";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(56, 56, 968, 968);
+
+  // Büyük tırnak işareti
+  ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
+  ctx.font = "bold 180px Georgia, serif";
+  ctx.fillText("“", 95, 225);
+
+  // Metni satırlara böl
+  const maxWidth = 860;
+  const fontSize = current.text.length > 260 ? 38 : current.text.length > 140 ? 46 : 54;
+  const lineHeight = Math.round(fontSize * 1.48);
+  ctx.font = `500 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  ctx.fillStyle = "#f8fafc";
+
+  const words = current.text.split(/\s+/);
+  const lines = [];
+  let line = "";
+  for (const word of words) {
+    const test = line ? `${line} ${word}` : word;
+    if (ctx.measureText(test).width > maxWidth && line) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = test;
+    }
+  }
+  if (line) lines.push(line);
+
+  const totalTextHeight = lines.length * lineHeight;
+  let startY = Math.max(270, (1080 - totalTextHeight) / 2);
+
+  lines.forEach((l) => {
+    ctx.fillText(l, 110, startY);
+    startY += lineHeight;
+  });
+
+  // Yazar varsa ekle
+  if (current.author) {
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = 'italic 600 36px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.fillText(`— ${current.author}`, 110, Math.min(930, startY + 40));
+  }
+
+  // Alt imza
+  ctx.fillStyle = "rgba(148, 163, 184, 0.6)";
+  ctx.font = '600 26px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.fillText("Söz Defterim", 110, 975);
+
+  canvas.toBlob(async (blob) => {
+    if (!blob) return;
+    const file = new File([blob], "soz-karti.png", { type: "image/png" });
+
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({
+          files: [file],
+          title: "Söz Defterim",
+        });
+        return;
+      } catch {
+        // Kullanıcı iptal ederse indirmeye düş
+      }
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "soz-karti.png";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("🖼️ Söz kartı görseli indirildi");
+  }, "image/png");
+}
+
+/* =========================================================
+   6. KAYIT, YEDEKLEME, TEMA, YAZI BOYUTU VE BİLDİRİMLER
    ========================================================= */
 
 function saveToStorage() {
@@ -428,7 +659,8 @@ function saveToStorage() {
 function loadFromStorage() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    state.quotes = raw ? JSON.parse(raw) : [];
+    const parsed = raw ? JSON.parse(raw) : [];
+    state.quotes = Array.isArray(parsed) ? parsed : [];
   } catch {
     state.quotes = [];
   }
@@ -442,6 +674,15 @@ function applyTheme(theme) {
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) metaTheme.setAttribute("content", isLight ? "#f8fafc" : "#0f172a");
   localStorage.setItem(THEME_KEY, theme);
+}
+
+function applyFontScale(index) {
+  const clamped = Math.max(0, Math.min(FONT_LEVELS.length - 1, index));
+  state.fontIndex = clamped;
+  const level = FONT_LEVELS[clamped];
+  document.documentElement.style.setProperty("--quote-font-size", level.size);
+  el.fontSizeLabel.textContent = level.label;
+  localStorage.setItem(FONT_SIZE_KEY, String(clamped));
 }
 
 let toastTimer = null;
@@ -458,7 +699,7 @@ function showToast(message) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toast.classList.add("hidden");
-  }, 2600);
+  }, 2500);
 }
 
 function exportQuotesAsTxt() {
@@ -467,17 +708,75 @@ function exportQuotesAsTxt() {
     return;
   }
 
-  const content = state.quotes.map((q) => q.text).join("\n\n");
+  const content = state.quotes
+    .map((q) => {
+      let line = q.text;
+      if (q.author) line += ` — ${q.author}`;
+      if (Array.isArray(q.tags) && q.tags.length) line += ` ${q.tags.join(" ")}`;
+      return line;
+    })
+    .join("\n\n");
+
   const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
   const url = URL.createObjectURL(blob);
-
   const link = document.createElement("a");
   link.href = url;
   link.download = "soz-defterim-yedek.txt";
   link.click();
-
   URL.revokeObjectURL(url);
   showToast(`${state.quotes.length} söz .txt olarak indirildi`);
+}
+
+function exportQuotesAsJson() {
+  if (state.quotes.length === 0) {
+    showToast("Yedeklenecek söz yok");
+    return;
+  }
+
+  const payload = JSON.stringify(state.quotes, null, 2);
+  const blob = new Blob([payload], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `soz-defterim-tam-yedek-${new Date().toISOString().slice(0, 10)}.json`;
+  link.click();
+  URL.revokeObjectURL(url);
+  showToast("Tam yedek (.json) indirildi");
+}
+
+function importJsonBackup(jsonText) {
+  const arr = JSON.parse(jsonText);
+  if (!Array.isArray(arr)) throw new Error("Geçersiz JSON formatı");
+
+  const existingKeys = new Set(
+    state.quotes.map((q) => normalizeDuplicateKey(q.text))
+  );
+  let addedCount = 0;
+
+  for (const item of arr) {
+    if (!item || typeof item.text !== "string" || !item.text.trim()) continue;
+    const key = normalizeDuplicateKey(item.text);
+    if (existingKeys.has(key)) continue;
+
+    existingKeys.add(key);
+    const sentences = countSentences(item.text);
+    state.quotes.push({
+      id: item.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      text: item.text.trim(),
+      author: item.author || "",
+      tags: Array.isArray(item.tags) ? item.tags : [],
+      sentences,
+      pool: detectPool(sentences),
+      favorite: Boolean(item.favorite),
+      createdAt: item.createdAt || Date.now(),
+    });
+    addedCount++;
+  }
+
+  state.decks = {};
+  saveToStorage();
+  if (state.quotes.length > 0) renderCard(state.quotes[state.quotes.length - 1], true);
+  showToast(`JSON yedekten ${addedCount} yeni söz yüklendi`);
 }
 
 function isAnyModalOpen() {
@@ -489,14 +788,32 @@ function isAnyModalOpen() {
 }
 
 /* =========================================================
-   6. TÜM ETKİLEŞİMLER VE OLAY DİNLEYİCİLERİ
+   7. TÜM ETKİLEŞİMLER VE OLAY DİNLEYİCİLERİ
    ========================================================= */
 
 function bindEvents() {
-  // Gezinti
+  // Gezinti: Oklar Sıralı, Ortadaki Buton Rastgele
   el.randomBtn.addEventListener("click", () => showRandomQuote(true));
   el.prevBtn.addEventListener("click", showPrevQuote);
   el.nextBtn.addEventListener("click", showNextQuote);
+  el.dailyQuoteBtn.addEventListener("click", showDailyQuote);
+
+  // Kart Numarasına Dokununca Doğrudan Gitme (50 / 120)
+  el.quoteIndex.addEventListener("click", () => {
+    const filtered = getFilteredQuotes();
+    if (filtered.length === 0) return;
+
+    const input = prompt(`1 ile ${filtered.length} arasında gitmek istediğin söz numarasını yaz:`);
+    if (!input) return;
+
+    const target = parseInt(input.trim(), 10);
+    if (isNaN(target) || target < 1 || target > filtered.length) {
+      showToast(`1 - ${filtered.length} arası bir sayı girmelisin`);
+      return;
+    }
+
+    renderCard(filtered[target - 1], true);
+  });
 
   // Havuz Sekmeleri
   el.poolTabs.addEventListener("click", (e) => {
@@ -507,9 +824,8 @@ function bindEvents() {
     btn.classList.add("active");
 
     state.activePool = btn.dataset.pool;
-    state.history = [];
-    state.historyIndex = -1;
-    showRandomQuote(true);
+    const filtered = getFilteredQuotes();
+    renderCard(filtered[0] || null, true);
   });
 
   // Favori
@@ -520,7 +836,7 @@ function bindEvents() {
     current.favorite = !current.favorite;
     saveToStorage();
     renderCard(current, false);
-    showToast(current.favorite ? "Favorilere eklendi" : "Favorilerden çıkarıldı");
+    showToast(current.favorite ? "★ Favorilere eklendi" : "Favorilerden çıkarıldı");
   });
 
   // Kopyala
@@ -528,22 +844,26 @@ function bindEvents() {
     const current = state.quotes.find((q) => q.id === state.currentQuoteId);
     if (!current) return;
 
+    const fullText = current.author ? `${current.text}\n— ${current.author}` : current.text;
     try {
-      await navigator.clipboard.writeText(current.text);
-      showToast("Söz kopyalandı");
+      await navigator.clipboard.writeText(fullText);
+      showToast("Söz panoya kopyalandı");
     } catch {
       showToast("Kopyalama başarısız");
     }
   });
 
-  // Yapay Zeka ile Düzelt (API anahtarı yoksa çevrimdışı motor çalışır)
+  // Görsel Kart Paylaş / İndir
+  el.shareImgBtn.addEventListener("click", shareOrDownloadQuoteCard);
+
+  // Yapay Zeka ile Düzelt
   el.aiFixBtn.addEventListener("click", async () => {
     const current = state.quotes.find((q) => q.id === state.currentQuoteId);
     if (!current) return;
 
     const originalBtnText = el.aiFixBtn.textContent;
     el.aiFixBtn.disabled = true;
-    el.aiFixBtn.textContent = "⏳ Onarılıyor...";
+    el.aiFixBtn.textContent = "⏳...";
 
     try {
       const result = await repairWithGeminiAI(current.text);
@@ -552,27 +872,22 @@ function bindEvents() {
       current.pool = detectPool(current.sentences);
       saveToStorage();
       renderCard(current, false);
-
-      if (result.usedAI) {
-        showToast("✨ Yapay zeka ile onarıldı");
-      } else {
-        showToast("Çevrimdışı toparlandı (AI için ⚙️'dan anahtar ekle)");
-      }
+      showToast(result.usedAI ? "✨ Yapay zeka ile onarıldı" : "Çevrimdışı noktalama toparlandı");
     } catch (err) {
-      console.error("AI Onarım Hatası:", err);
-      showToast(`AI hatası: ${err.message.slice(0, 55)}`);
+      showToast(`AI hatası: ${err.message.slice(0, 45)}`);
     } finally {
       el.aiFixBtn.disabled = false;
       el.aiFixBtn.textContent = originalBtnText;
     }
   });
 
-  // Kart Düzenleme Penceresi
+  // Düzenleme Penceresi
   el.editBtn.addEventListener("click", () => {
     const current = state.quotes.find((q) => q.id === state.currentQuoteId);
     if (!current) return;
 
     el.editQuoteInput.value = current.text;
+    el.editAuthorInput.value = current.author || "";
     el.editModal.classList.remove("hidden");
     el.editQuoteInput.focus();
   });
@@ -595,6 +910,7 @@ function bindEvents() {
     }
 
     current.text = updatedText;
+    current.author = el.editAuthorInput.value.trim();
     current.sentences = countSentences(updatedText);
     current.pool = detectPool(current.sentences);
     state.decks = {};
@@ -606,26 +922,27 @@ function bindEvents() {
 
   // Kart Silme
   el.deleteBtn.addEventListener("click", () => {
-    const current = state.quotes.find((q) => q.id === state.currentQuoteId);
-    if (!current) return;
+    const filteredBefore = getFilteredQuotes();
+    const currentIdx = filteredBefore.findIndex((q) => q.id === state.currentQuoteId);
+    if (currentIdx === -1) return;
 
-    const confirmed = confirm("Bu sözü kalıcı olarak silmek istiyor musun?");
-    if (!confirmed) return;
+    const current = filteredBefore[currentIdx];
+    if (!confirm("Bu sözü kalıcı olarak silmek istiyor musun?")) return;
 
     state.quotes = state.quotes.filter((q) => q.id !== current.id);
-    state.history = state.history.filter((id) => id !== current.id);
-    state.historyIndex = state.history.length - 1;
     state.decks = {};
     saveToStorage();
-    showRandomQuote(true);
+
+    const filteredAfter = getFilteredQuotes();
+    const nextCard = filteredAfter[Math.min(currentIdx, filteredAfter.length - 1)] || null;
+    renderCard(nextCard, true);
     showToast("Söz silindi");
   });
 
-  // Ayarlar ve Gemini API Penceresi
+  // Ayarlar Penceresi
   el.settingsBtn.addEventListener("click", () => {
     el.apiKeyInput.value = localStorage.getItem(API_KEY_STORAGE) || "";
-    el.aiModelInput.value =
-      localStorage.getItem(AI_MODEL_STORAGE) || DEFAULT_AI_MODEL;
+    el.aiModelInput.value = localStorage.getItem(AI_MODEL_STORAGE) || DEFAULT_AI_MODEL;
     el.settingsModal.classList.remove("hidden");
   });
 
@@ -635,24 +952,25 @@ function bindEvents() {
     if (e.target === el.settingsModal) closeSettingsModal();
   });
 
+  el.fontDecBtn.addEventListener("click", () => applyFontScale(state.fontIndex - 1));
+  el.fontIncBtn.addEventListener("click", () => applyFontScale(state.fontIndex + 1));
+
   el.saveSettingsBtn.addEventListener("click", () => {
     const key = el.apiKeyInput.value.trim();
     const model = el.aiModelInput.value.trim() || DEFAULT_AI_MODEL;
 
-    if (key) {
-      localStorage.setItem(API_KEY_STORAGE, key);
-    } else {
-      localStorage.removeItem(API_KEY_STORAGE);
-    }
+    if (key) localStorage.setItem(API_KEY_STORAGE, key);
+    else localStorage.removeItem(API_KEY_STORAGE);
+
     localStorage.setItem(AI_MODEL_STORAGE, model);
     closeSettingsModal();
-    showToast(key ? "Gemini AI anahtarı kaydedildi" : "Ayarlar güncellendi");
+    showToast("Ayarlar kaydedildi");
   });
 
   el.clearApiKeyBtn.addEventListener("click", () => {
     localStorage.removeItem(API_KEY_STORAGE);
     el.apiKeyInput.value = "";
-    showToast("API anahtarı cihazdan silindi");
+    showToast("API anahtarı silindi");
   });
 
   el.clearAllQuotesBtn.addEventListener("click", () => {
@@ -661,15 +979,10 @@ function bindEvents() {
       return;
     }
 
-    const ok = confirm(
-      `Kayıtlı ${state.quotes.length} sözün tamamı silinecek. Önce .txt yedeği aldığından emin misin?`
-    );
-    if (!ok) return;
+    if (!confirm(`Kayıtlı ${state.quotes.length} sözün tamamı silinecek. Emin misin?`)) return;
 
     state.quotes = [];
     state.decks = {};
-    state.history = [];
-    state.historyIndex = -1;
     saveToStorage();
     closeSettingsModal();
     renderCard(null, false);
@@ -685,37 +998,30 @@ function bindEvents() {
   // Arama
   el.searchToggleBtn.addEventListener("click", () => {
     el.searchBar.classList.toggle("hidden");
-    if (!el.searchBar.classList.contains("hidden")) {
-      el.searchInput.focus();
-    }
+    if (!el.searchBar.classList.contains("hidden")) el.searchInput.focus();
   });
 
   el.searchInput.addEventListener("input", () => {
     state.searchQuery = el.searchInput.value;
-    state.history = [];
-    state.historyIndex = -1;
-    showRandomQuote(false);
+    const filtered = getFilteredQuotes();
+    renderCard(filtered[0] || null, false);
   });
 
   el.clearSearchBtn.addEventListener("click", () => {
     el.searchInput.value = "";
     state.searchQuery = "";
     el.searchBar.classList.add("hidden");
-    state.history = [];
-    state.historyIndex = -1;
-    showRandomQuote(false);
+    const filtered = getFilteredQuotes();
+    renderCard(filtered[0] || null, false);
   });
 
-  // Not Ekleme Penceresi
+  // Not Ekleme ve Yedekleme Penceresi
   el.openImportBtn.addEventListener("click", () => {
     el.importModal.classList.remove("hidden");
     el.bulkInput.focus();
   });
 
-  el.closeImportBtn.addEventListener("click", () => {
-    el.importModal.classList.add("hidden");
-  });
-
+  el.closeImportBtn.addEventListener("click", () => el.importModal.classList.add("hidden"));
   el.importModal.addEventListener("click", (e) => {
     if (e.target === el.importModal) el.importModal.classList.add("hidden");
   });
@@ -726,8 +1032,18 @@ function bindEvents() {
 
     const reader = new FileReader();
     reader.onload = (ev) => {
-      el.bulkInput.value = ev.target.result || "";
-      showToast(`${file.name} yüklendi, "Ayrıştır ve Kaydet"e bas`);
+      const text = ev.target.result || "";
+      if (file.name.toLowerCase().endsWith(".json")) {
+        try {
+          importJsonBackup(text);
+          el.importModal.classList.add("hidden");
+        } catch (err) {
+          showToast(`JSON okuma hatası: ${err.message}`);
+        }
+      } else {
+        el.bulkInput.value = text;
+        showToast(`${file.name} yüklendi, "Kaydet"e bas`);
+      }
     };
     reader.readAsText(file, "UTF-8");
     e.target.value = "";
@@ -736,13 +1052,14 @@ function bindEvents() {
   el.saveNotesBtn.addEventListener("click", () => {
     const raw = el.bulkInput.value.trim();
     if (!raw) {
-      showToast("Önce not yapıştır veya .txt seç");
+      showToast("Önce not yapıştır veya dosya seç");
       return;
     }
 
     const { added, skippedDuplicates } = parseBulkNotes(
       raw,
-      el.autoCleanCheck.checked
+      el.autoCleanCheck.checked,
+      el.splitModeSelect.value
     );
 
     if (added.length === 0) {
@@ -756,7 +1073,7 @@ function bindEvents() {
 
     el.bulkInput.value = "";
     el.importModal.classList.add("hidden");
-    showRandomQuote(true);
+    renderCard(added[0], true);
 
     const msg =
       skippedDuplicates > 0
@@ -766,8 +1083,9 @@ function bindEvents() {
   });
 
   el.exportTxtBtn.addEventListener("click", exportQuotesAsTxt);
+  el.exportJsonBtn.addEventListener("click", exportQuotesAsJson);
 
-  // Mobil Sağa / Sola Kaydırma (Swipe)
+  // Mobil Sağa / Sola Kaydırma (Sıralı)
   let touchStartX = 0;
   el.quoteCard.addEventListener(
     "touchstart",
@@ -790,7 +1108,7 @@ function bindEvents() {
   // Klavye Kısayolları
   document.addEventListener("keydown", (e) => {
     if (isAnyModalOpen()) return;
-    if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
 
     if (e.code === "Space") {
       e.preventDefault();
@@ -804,27 +1122,45 @@ function bindEvents() {
 }
 
 /* =========================================================
-   7. BAŞLATMA (INIT)
+   8. BAŞLATMA VE PWA GÜNCELLEME ALGILAMA
    ========================================================= */
+
 function init() {
   const savedTheme = localStorage.getItem(THEME_KEY) || "dark";
+  const savedFont = parseInt(localStorage.getItem(FONT_SIZE_KEY) || "1", 10);
   applyTheme(savedTheme);
+  applyFontScale(isNaN(savedFont) ? 1 : savedFont);
   loadFromStorage();
   bindEvents();
 
   if (state.quotes.length > 0) {
-    showRandomQuote(false);
+    renderCard(state.quotes[0], false);
   } else {
     renderCard(null, false);
   }
 }
 
 init();
-// Çevrimdışı çalışma (PWA Service Worker) kaydı
+
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
     navigator.serviceWorker
       .register("./sw.js")
+      .then((reg) => {
+        reg.addEventListener("updatefound", () => {
+          const newWorker = reg.installing;
+          if (!newWorker) return;
+          newWorker.addEventListener("statechange", () => {
+            if (newWorker.state === "installed" && navigator.serviceWorker.controller) {
+              el.updateBanner.classList.remove("hidden");
+            }
+          });
+        });
+      })
       .catch((err) => console.warn("Service Worker kaydı başarısız:", err));
+  });
+
+  el.reloadAppBtn.addEventListener("click", () => {
+    window.location.reload();
   });
 }
